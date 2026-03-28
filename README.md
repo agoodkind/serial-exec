@@ -61,10 +61,23 @@ Global flags:
 ## Development
 
 ```bash
-cargo build
-cargo test
-cargo clippy
-cargo fmt --check
+cargo build-native
+cargo test-all
+cargo clippy-warn
+cargo fmt-check
+```
+
+### Cargo aliases
+
+Configured in `.cargo/config.toml`:
+
+```bash
+cargo build-native
+cargo build-aarch64-linux-musl
+cargo build-x86_64-linux-musl
+cargo test-all
+cargo clippy-warn
+cargo fmt-check
 ```
 
 ### Cross-compile Linux musl from macOS
@@ -85,6 +98,18 @@ RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld.lld' \
   cargo build --release --target x86_64-unknown-linux-musl
 ```
 
+You can also call the aliases after exporting the same environment:
+
+```bash
+RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld.lld' \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build-aarch64-linux-musl
+
+RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld.lld' \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build-x86_64-linux-musl
+```
+
 This is the same strategy used in the CI release workflow, which currently builds all targets with
 `cargo` directly and avoids container-emulation issues.
 
@@ -94,3 +119,15 @@ GitHub Actions builds and publishes:
 - `serial-exec-linux-arm64`
 - `serial-exec-linux-amd64`
 - `serial-exec-darwin-arm64`
+
+### Drift-proof context
+
+`README.md`, `.cargo/config.toml`, `.github/workflows/release.yml`, and `AGENTS.md` are treated as
+the active coordination points:
+
+- `.cargo/config.toml` is the source of local command aliases.
+- `release.yml` is the source of build matrix and linker strategy.
+- `AGENTS.md` records agent-facing notes for future changes.
+
+When release targets, artifact names, aliases, or cross-build strategy changes, update the three files
+(`release.yml`, `AGENTS.md`, `README.md`) at the same time before merging to avoid documentation drift.
