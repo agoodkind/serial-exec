@@ -23,7 +23,10 @@ pub fn run_command(
     wakeup(conn, Duration::from_secs(2))?;
 
     let sentinel = format!("SERIAL_EXEC_DONE_{}", Uuid::new_v4());
-    let echo_command = format!("{}; echo \"SERIAL_EXEC_RC=$?\"; echo {}", command, sentinel);
+    let echo_command = format!(
+        "{}; echo \"SERIAL_EXEC_RC=$?\"; echo {}",
+        command, sentinel,
+    );
 
     conn.write_line(&echo_command)?;
 
@@ -93,46 +96,34 @@ fn read_until_sentinel(
     let mut prompt_deadline: Option<Instant> = None;
 
     loop {
-        let count = conn.read_available(&mut buffer)?;
-        if count > 0 {
-            let snapshot = String::from_utf8_lossy(&buffer);
-            let sentinel_seen = snapshot.contains(sentinel);
+        conn.read_available(&mut buffer)?;
 
-            if sentinel_seen && !prompt_seen {
-                if let Some(prompt_re) = &prompt {
-                    if prompt_re.is_match(&snapshot) {
-                        return Ok(snapshot.to_string());
-                    }
+        let snapshot = String::from_utf8_lossy(&buffer);
+        let found = sentinel_on_own_line(&snapshot, sentinel);
 
-                    if prompt_deadline.is_none() {
-                        prompt_deadline = Some(Instant::now() + Duration::from_millis(250));
-                    }
-                } else {
-                    prompt_seen = true;
+        if found && !prompt_seen {
+            if let Some(prompt_re) = &prompt {
+                if prompt_re.is_match(&snapshot) {
+                    return Ok(snapshot.to_string());
                 }
-            }
 
-            if sentinel_seen && prompt_seen {
-                return Ok(snapshot.to_string());
-            }
-
-            if let Some(deadline) = prompt_deadline
-                && Instant::now() >= deadline
-            {
-                return Ok(snapshot.to_string());
+                if prompt_deadline.is_none() {
+                    prompt_deadline =
+                        Some(Instant::now() + Duration::from_millis(250));
+                }
+            } else {
+                prompt_seen = true;
             }
         }
 
-        if sentinel_seen(&buffer, sentinel) {
-            if prompt_seen {
-                return Ok(snapshot_for(&buffer));
-            }
+        if found && prompt_seen {
+            return Ok(snapshot.to_string());
+        }
 
-            if let Some(deadline) = prompt_deadline
-                && Instant::now() >= deadline
-            {
-                return Ok(snapshot_for(&buffer));
-            }
+        if let Some(pd) = prompt_deadline
+            && Instant::now() >= pd
+        {
+            return Ok(snapshot.to_string());
         }
 
         if Instant::now() >= deadline {
@@ -145,39 +136,61 @@ fn read_until_sentinel(
     }
 }
 
-fn snapshot_for(buffer: &[u8]) -> String {
-    String::from_utf8_lossy(buffer).to_string()
+fn sentinel_on_own_line(text: &str, sentinel: &str) -> bool {
+    let cleaned = strip_ansi(text);
+    let normalized = cleaned.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .lines()
+        .any(|line| line.trim() == sentinel)
 }
 
-fn sentinel_seen(buffer: &[u8], sentinel: &str) -> bool {
-    snapshot_for(buffer).contains(sentinel)
+fn strip_ansi(input: &str) -> String {
+    let ansi_re = Regex::new(
+        r"\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b\([A-Za-z]|\x1b\][^\x07]*\x07|\x08",
+    )
+    .expect("valid ansi regex");
+    ansi_re.replace_all(input, "").to_string()
 }
 
-fn parse_run_output(raw: &str, echoed_command: &str, sentinel: &str) -> (String, Option<i32>) {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut lines: Vec<&str> = normalized.lines().collect();
+fn parse_run_output(raw: &str, _echoed_command: &str, sentinel: &str) -> (String, Option<i32>) {
+    let cleaned = strip_ansi(raw);
+    let normalized = cleaned.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
 
-    while let Some(line) = lines.first() {
-        if line.trim().is_empty() {
-            lines.remove(0);
-            continue;
+    // Use the *last* line containing the sentinel, since the first
+    // occurrence is typically the echoed command itself.
+    let sentinel_index = lines.iter().rposition(|line| line.contains(sentinel));
+    let end = sentinel_index.unwrap_or(lines.len());
+
+    // The echoed command spans the first N lines (possibly wrapped by
+    // the serial console at 80 columns). Find where `SERIAL_EXEC_DONE_`
+    // first appears, then accumulate lines until the joined text
+    // contains the full sentinel. Everything after that is real output.
+    let framing_start = lines[..end]
+        .iter()
+        .position(|line| line.contains("SERIAL_EXEC_DONE_"));
+    let start = match framing_start {
+        Some(framing_index) => {
+            let mut joined = String::new();
+            let mut past = framing_index;
+            for (index, line) in lines[framing_index..end].iter().enumerate() {
+                joined.push_str(line);
+                past = framing_index + index + 1;
+                if joined.contains(sentinel) {
+                    break;
+                }
+            }
+            past
         }
-
-        break;
-    }
-
-    if lines
-        .first()
-        .is_some_and(|line| line.trim() == echoed_command)
-    {
-        lines.remove(0);
-    }
-
-    let sentinel_index = lines.iter().position(|line| line.contains(sentinel));
-    let output_lines = match sentinel_index {
-        Some(index) => &lines[..index],
-        None => &lines,
+        None => {
+            lines[..end]
+                .iter()
+                .position(|line| !line.trim().is_empty())
+                .unwrap_or(0)
+        }
     };
+
+    let output_lines = &lines[start..end];
 
     let mut rc_index: Option<usize> = None;
     let mut exit_code = None;
@@ -190,17 +203,14 @@ fn parse_run_output(raw: &str, echoed_command: &str, sentinel: &str) -> (String,
         }
     }
 
-    let mut output_end = output_lines.len();
-    if let Some(index) = rc_index {
-        output_end = index;
-    }
+    let output_end = rc_index.unwrap_or(output_lines.len());
 
     let stdout = output_lines[..output_end]
         .iter()
         .map(|line| line.trim_end())
         .collect::<Vec<_>>()
         .join("\n")
-        .trim_end()
+        .trim()
         .to_string();
 
     (stdout, exit_code)
@@ -208,7 +218,7 @@ fn parse_run_output(raw: &str, echoed_command: &str, sentinel: &str) -> (String,
 
 #[cfg(test)]
 mod tests {
-    use super::parse_run_output;
+    use super::{parse_run_output, strip_ansi};
 
     #[test]
     fn parse_output_keeps_command_result() {
@@ -224,14 +234,77 @@ mod tests {
     }
 
     #[test]
+    fn parse_output_handles_wrapped_echo() {
+        // Simulates an 80-col serial console wrapping the echoed command
+        let raw = "qm list; echo \"SERIAL_EXEC_RC=$?\"; echo SERIAL_EXEC_DONE_abc12345678\r\n90\r\nhello world\r\nSERIAL_EXEC_RC=0\r\nSERIAL_EXEC_DONE_abc1234567890\r\nroot@vault:~$ ";
+        let (stdout, exit_code) = parse_run_output(
+            raw,
+            "qm list; echo \"SERIAL_EXEC_RC=$?\"; echo SERIAL_EXEC_DONE_abc1234567890",
+            "SERIAL_EXEC_DONE_abc1234567890",
+        );
+
+        assert_eq!(stdout, "hello world");
+        assert_eq!(exit_code, Some(0));
+    }
+
+    #[test]
     fn parse_output_uses_last_rc_line() {
-        let raw = "echo cmd\r\nSERIAL_EXEC_RC=2\r\nSERIAL_EXEC_RC=7\r\nSERIAL_EXEC_DONE_xyz\r\n";
-        let (_, exit_code) = parse_run_output(
+        let raw = "echo cmd; echo \"SERIAL_EXEC_RC=$?\"; echo SERIAL_EXEC_DONE_xyz\r\nline1\r\nSERIAL_EXEC_RC=7\r\nSERIAL_EXEC_DONE_xyz\r\n";
+        let (stdout, exit_code) = parse_run_output(
             raw,
             "cmd; echo \"SERIAL_EXEC_RC=$?\"; echo SERIAL_EXEC_DONE_xyz",
             "SERIAL_EXEC_DONE_xyz",
         );
 
+        assert_eq!(stdout, "line1");
         assert_eq!(exit_code, Some(7));
+    }
+
+    #[test]
+    fn parse_output_strips_ansi_escapes() {
+        let raw = "\x1b[1m\x1b[7m#\x1b[27m\x1b[1m\x1b[0m\x1b(B echo HELLO; echo \"SERIAL_EXEC_RC=$?\"; echo SERIAL_EXEC_DONE_abc\r\nHELLO\r\nSERIAL_EXEC_RC=0\r\nSERIAL_EXEC_DONE_abc\r\nroot@vault:~$ ";
+        let (stdout, exit_code) = parse_run_output(
+            raw,
+            "echo HELLO; echo \"SERIAL_EXEC_RC=$?\"; echo SERIAL_EXEC_DONE_abc",
+            "SERIAL_EXEC_DONE_abc",
+        );
+
+        assert_eq!(stdout, "HELLO");
+        assert_eq!(exit_code, Some(0));
+    }
+
+    #[test]
+    fn parse_output_multiline_result() {
+        let raw = "echo cmd; echo \"SERIAL_EXEC_RC=$?\"; echo SERIAL_EXEC_DONE_m\r\nfoo\r\nbar\r\nbaz\r\nSERIAL_EXEC_RC=0\r\nSERIAL_EXEC_DONE_m\r\n$ ";
+        let (stdout, exit_code) = parse_run_output(
+            raw,
+            "echo cmd; echo \"SERIAL_EXEC_RC=$?\"; echo SERIAL_EXEC_DONE_m",
+            "SERIAL_EXEC_DONE_m",
+        );
+
+        assert_eq!(stdout, "foo\nbar\nbaz");
+        assert_eq!(exit_code, Some(0));
+    }
+
+    #[test]
+    fn parse_output_with_starship_prompt() {
+        let raw = "12:39:50.822 vault ~\r\n\x1b[?2004h❯ c\x08cat /etc/os-release; echo \"SERIAL_EXEC_RC=$?\"; echo SERIAL_EXEC_DONE_abc123\x1b[?2004l\r\nline one\r\nline two\r\nSERIAL_EXEC_RC=0\r\nSERIAL_EXEC_DONE_abc123\r\nroot@vault:~$ ";
+        let (stdout, exit_code) = parse_run_output(
+            raw,
+            "cat /etc/os-release; echo \"SERIAL_EXEC_RC=$?\"; echo SERIAL_EXEC_DONE_abc123",
+            "SERIAL_EXEC_DONE_abc123",
+        );
+
+        assert_eq!(stdout, "line one\nline two");
+        assert_eq!(exit_code, Some(0));
+    }
+
+    #[test]
+    fn strip_ansi_removes_escape_sequences() {
+        assert_eq!(strip_ansi("\x1b[1mhello\x1b[0m"), "hello");
+        assert_eq!(strip_ansi("\x1b(Bplain"), "plain");
+        assert_eq!(strip_ansi("no escapes here"), "no escapes here");
+        assert_eq!(strip_ansi("\x1b[?2004htext\x1b[?2004l"), "text");
+        assert_eq!(strip_ansi("a\x08b"), "ab");
     }
 }
