@@ -67,6 +67,27 @@ cargo clippy
 cargo fmt --check
 ```
 
+### Cross-compile Linux musl from macOS
+
+For local Linux musl targets on macOS, install the target and LLVM tools and use the
+`rust-lld` linker:
+
+```bash
+rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+rustup component add llvm-tools
+
+RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld.lld' \
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --release --target aarch64-unknown-linux-musl
+
+RUSTFLAGS='-C linker=rust-lld -C linker-flavor=ld.lld' \
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+  cargo build --release --target x86_64-unknown-linux-musl
+```
+
+This is the same strategy used in the CI release workflow, which currently builds all targets with
+`cargo` directly and avoids container-emulation issues.
+
 ## Release
 
 GitHub Actions builds and publishes:

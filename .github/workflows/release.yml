@@ -12,12 +12,17 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
             name: serial-exec-linux-arm64
+            cargo_target_env: AARCH64_UNKNOWN_LINUX_MUSL
+            set_linker: true
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             name: serial-exec-linux-amd64
+            cargo_target_env: X86_64_UNKNOWN_LINUX_MUSL
+            set_linker: true
           - target: aarch64-apple-darwin
             os: macos-latest
             name: serial-exec-darwin-arm64
+            set_linker: false
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -25,19 +30,19 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          target: ${{ matrix.target }}
 
-      - name: Install cross (Linux targets)
-        if: contains(matrix.target, 'linux')
-        run: cargo install cross --git https://github.com/cross-rs/cross
+      - name: Configure Linux static linker
+        if: matrix.set_linker == true
+        run: |
+          rustup component add llvm-tools
+          echo "CARGO_TARGET_${{ matrix.cargo_target_env }}_LINKER=rust-lld" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=ld.lld" >> "$GITHUB_ENV"
 
       - name: Build
         run: |
-          if [[ "${{ matrix.target }}" == *linux* ]]; then
-            cross build --release --target ${{ matrix.target }}
-          else
-            rustup target add ${{ matrix.target }}
-            cargo build --release --target ${{ matrix.target }}
-          fi
+          cargo build --release --target ${{ matrix.target }}
 
       - name: Prepare release artifact
         run: |
