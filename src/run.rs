@@ -1,6 +1,6 @@
 use crate::config::HostConfig;
 use crate::error::SerialExecError;
-use crate::serial::Conn;
+use crate::transport::Transport;
 use regex::Regex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,19 +14,22 @@ pub struct RunResult {
 }
 
 pub fn run_command(
-    conn: &mut Conn,
+    conn: &mut dyn Transport,
     host_config: &HostConfig,
     command: &str,
     timeout: Duration,
 ) -> Result<RunResult, SerialExecError> {
     let start = Instant::now();
+    let auto_login_done = host_config.user.is_some() && host_config.password.is_some();
+
+    if let (Some(user), Some(password)) = (&host_config.user, &host_config.password) {
+        auto_login(conn, user, password, Duration::from_secs(2))?;
+    }
+
     wakeup(conn, Duration::from_secs(2))?;
 
     let sentinel = format!("SERIAL_EXEC_DONE_{}", Uuid::new_v4());
-    let echo_command = format!(
-        "{}; echo \"SERIAL_EXEC_RC=$?\"; echo {}",
-        command, sentinel,
-    );
+    let echo_command = format!("{}; echo \"SERIAL_EXEC_RC=$?\"; echo {}", command, sentinel,);
 
     conn.write_line(&echo_command)?;
 
@@ -34,6 +37,10 @@ pub fn run_command(
 
     let elapsed = start.elapsed();
     let (stdout, exit_code) = parse_run_output(&raw_output, &echo_command, &sentinel);
+
+    if auto_login_done {
+        auto_logout(conn);
+    }
 
     Ok(RunResult {
         stdout,
@@ -43,7 +50,77 @@ pub fn run_command(
     })
 }
 
-pub fn wakeup(conn: &mut Conn, probe_timeout: Duration) -> Result<(), SerialExecError> {
+fn auto_login(
+    conn: &mut dyn Transport,
+    user: &str,
+    password: &str,
+    timeout: Duration,
+) -> Result<(), SerialExecError> {
+    conn.write_bytes(b"\r")?;
+
+    let deadline = Instant::now() + timeout;
+    let mut buffer = Vec::new();
+
+    loop {
+        conn.read_available(&mut buffer)?;
+        let text = String::from_utf8_lossy(&buffer);
+        let lower = text.to_lowercase();
+
+        if lower.contains("$ ") || lower.contains("# ") {
+            return Ok(());
+        }
+
+        if lower.contains("login:") {
+            conn.write_line(user)?;
+            break;
+        }
+
+        if Instant::now() >= deadline {
+            return Err(SerialExecError::SentinelTimeout {
+                elapsed_ms: timeout.as_millis() as u64,
+            });
+        }
+
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    buffer.clear();
+    let password_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        conn.read_available(&mut buffer)?;
+        let text = String::from_utf8_lossy(&buffer);
+
+        if text.to_lowercase().contains("password:") {
+            conn.write_line(password)?;
+            thread::sleep(Duration::from_secs(1));
+            let mut drain = Vec::new();
+            for _ in 0..20 {
+                conn.read_available(&mut drain)?;
+                thread::sleep(Duration::from_millis(100));
+            }
+            return Ok(());
+        }
+
+        if Instant::now() >= password_deadline {
+            return Err(SerialExecError::SentinelTimeout {
+                elapsed_ms: Duration::from_secs(5).as_millis() as u64,
+            });
+        }
+
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn auto_logout(conn: &mut dyn Transport) {
+    let _ = conn.write_line("exit");
+    let mut drain = Vec::new();
+    for _ in 0..5 {
+        let _ = conn.read_available(&mut drain);
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub fn wakeup(conn: &mut dyn Transport, probe_timeout: Duration) -> Result<(), SerialExecError> {
     let start = Instant::now();
     conn.write_bytes(b"\r")?;
 
@@ -62,11 +139,14 @@ pub fn wakeup(conn: &mut Conn, probe_timeout: Duration) -> Result<(), SerialExec
     })
 }
 
-pub fn ping(conn: &mut Conn, timeout: Duration) -> Result<(), SerialExecError> {
+pub fn ping(conn: &mut dyn Transport, timeout: Duration) -> Result<(), SerialExecError> {
     wakeup(conn, timeout)
 }
 
-fn observed_bytes_within(conn: &mut Conn, timeout: Duration) -> Result<bool, SerialExecError> {
+fn observed_bytes_within(
+    conn: &mut dyn Transport,
+    timeout: Duration,
+) -> Result<bool, SerialExecError> {
     let deadline = Instant::now() + timeout;
     let mut buffer = Vec::new();
 
@@ -84,7 +164,7 @@ fn observed_bytes_within(conn: &mut Conn, timeout: Duration) -> Result<bool, Ser
 }
 
 fn read_until_sentinel(
-    conn: &mut Conn,
+    conn: &mut dyn Transport,
     sentinel: &str,
     timeout: Duration,
     prompt_pattern: Option<&str>,
@@ -108,8 +188,7 @@ fn read_until_sentinel(
                 }
 
                 if prompt_deadline.is_none() {
-                    prompt_deadline =
-                        Some(Instant::now() + Duration::from_millis(250));
+                    prompt_deadline = Some(Instant::now() + Duration::from_millis(250));
                 }
             } else {
                 prompt_seen = true;
@@ -139,9 +218,7 @@ fn read_until_sentinel(
 fn sentinel_on_own_line(text: &str, sentinel: &str) -> bool {
     let cleaned = strip_ansi(text);
     let normalized = cleaned.replace("\r\n", "\n").replace('\r', "\n");
-    normalized
-        .lines()
-        .any(|line| line.trim() == sentinel)
+    normalized.lines().any(|line| line.trim() == sentinel)
 }
 
 fn strip_ansi(input: &str) -> String {
@@ -182,12 +259,10 @@ fn parse_run_output(raw: &str, _echoed_command: &str, sentinel: &str) -> (String
             }
             past
         }
-        None => {
-            lines[..end]
-                .iter()
-                .position(|line| !line.trim().is_empty())
-                .unwrap_or(0)
-        }
+        None => lines[..end]
+            .iter()
+            .position(|line| !line.trim().is_empty())
+            .unwrap_or(0),
     };
 
     let output_lines = &lines[start..end];

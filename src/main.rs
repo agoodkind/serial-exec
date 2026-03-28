@@ -4,13 +4,20 @@ mod error;
 mod run;
 mod serial;
 mod shell;
+mod transport;
+
+#[cfg(unix)]
+mod unix;
 
 use crate::cli::{Cli, Command};
-use crate::config::load_config;
+use crate::config::{HostConfig, load_config};
 use crate::error::SerialExecError;
 use crate::run::{ping, run_command};
-use crate::serial::Conn;
+use crate::serial::SerialConn;
 use crate::shell::run_shell;
+use crate::transport::Transport;
+#[cfg(unix)]
+use crate::unix::UnixConn;
 use anyhow::Context;
 use clap::Parser;
 use serde::Serialize;
@@ -48,6 +55,17 @@ struct ListOutput {
     hosts: Vec<HostSummary>,
 }
 
+fn open_transport(host_config: &HostConfig) -> Result<Box<dyn Transport + Send>, SerialExecError> {
+    #[cfg(unix)]
+    {
+        if host_config.is_unix_socket() {
+            let path = host_config.socket_path();
+            return Ok(Box::new(UnixConn::open(path)?));
+        }
+    }
+    Ok(Box::new(SerialConn::open(host_config)?))
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let config = load_config(cli.host_file.as_deref())?;
@@ -58,8 +76,8 @@ fn main() -> anyhow::Result<()> {
                 .get_host(&host)
                 .ok_or_else(|| SerialExecError::HostNotFound(host.clone()))?;
 
-            let mut conn = Conn::open(host_config).context("failed to open serial port")?;
-            let result = run_command(&mut conn, host_config, &command, cli.timeout)
+            let mut conn = open_transport(host_config).context("failed to open transport")?;
+            let result = run_command(&mut *conn, host_config, &command, cli.timeout)
                 .context("failed to run command")?;
 
             if cli.json {
@@ -85,16 +103,16 @@ fn main() -> anyhow::Result<()> {
             let host_config = config
                 .get_host(&host)
                 .ok_or_else(|| SerialExecError::HostNotFound(host.clone()))?;
-            let conn = Conn::open(host_config).context("failed to open serial port")?;
+            let conn = open_transport(host_config).context("failed to open transport")?;
             run_shell(Arc::new(Mutex::new(conn)))?;
         }
         Command::Ping { host } => {
             let host_config = config
                 .get_host(&host)
                 .ok_or_else(|| SerialExecError::HostNotFound(host.clone()))?;
-            let mut conn = Conn::open(host_config).context("failed to open serial port")?;
+            let mut conn = open_transport(host_config).context("failed to open transport")?;
 
-            let status = ping(&mut conn, cli.timeout).is_ok();
+            let status = ping(&mut *conn, cli.timeout).is_ok();
 
             if cli.json {
                 let payload = PingOutput {

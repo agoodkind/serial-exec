@@ -1,13 +1,14 @@
 use crate::config::HostConfig;
 use crate::error::SerialExecError;
+use crate::transport::Transport;
 use serial2::SerialPort;
 use std::time::Duration;
 
-pub struct Conn {
+pub struct SerialConn {
     port: SerialPort,
 }
 
-impl Conn {
+impl SerialConn {
     pub fn open(host: &HostConfig) -> Result<Self, SerialExecError> {
         let mut port = SerialPort::open(&host.device, host.baud).map_err(|source| {
             SerialExecError::SerialOpen {
@@ -21,18 +22,20 @@ impl Conn {
 
         Ok(Self { port })
     }
+}
 
-    pub fn write_line(&mut self, line: &str) -> Result<(), SerialExecError> {
+impl Transport for SerialConn {
+    fn write_line(&mut self, line: &str) -> Result<(), SerialExecError> {
         self.write_bytes(line.as_bytes())?;
         self.write_bytes(b"\r")
     }
 
-    pub fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), SerialExecError> {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), SerialExecError> {
         self.port.write_all(bytes)?;
         Ok(())
     }
 
-    pub fn read_available(&mut self, buffer: &mut Vec<u8>) -> Result<usize, SerialExecError> {
+    fn read_available(&mut self, buffer: &mut Vec<u8>) -> Result<usize, SerialExecError> {
         let mut temp = [0u8; 4096];
         match self.port.read(&mut temp) {
             Ok(count) => {
@@ -71,8 +74,9 @@ mod tests {
             baud: 115_200,
             prompt: None,
             user: None,
+            password: None,
         };
-        let mut conn = Conn::open(&host)?;
+        let mut conn = SerialConn::open(&host)?;
         let mut master = std::fs::File::from(pty.master);
 
         let expected = b"serial-exec-test\r\n";

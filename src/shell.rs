@@ -1,5 +1,5 @@
 use crate::error::SerialExecError;
-use crate::serial::Conn;
+use crate::transport::Transport;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::io::Error;
 use std::io::{self, Read, Write};
@@ -18,12 +18,16 @@ impl Drop for RawModeGuard {
     }
 }
 
-fn lock_conn(port: &Arc<Mutex<Conn>>) -> Result<std::sync::MutexGuard<'_, Conn>, SerialExecError> {
+type TransportBox = Box<dyn Transport + Send>;
+
+fn lock_conn(
+    port: &Arc<Mutex<TransportBox>>,
+) -> Result<std::sync::MutexGuard<'_, TransportBox>, SerialExecError> {
     port.lock()
         .map_err(|_| SerialExecError::Io(Error::other("serial connection lock was poisoned")))
 }
 
-pub fn run_shell(port: Arc<Mutex<Conn>>) -> Result<(), SerialExecError> {
+pub fn run_shell(port: Arc<Mutex<TransportBox>>) -> Result<(), SerialExecError> {
     enable_raw_mode()?;
     let _guard = RawModeGuard;
 
